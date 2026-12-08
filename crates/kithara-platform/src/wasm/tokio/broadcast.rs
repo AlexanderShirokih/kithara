@@ -47,14 +47,29 @@ pub mod error {
     pub struct SendError<T>(pub T);
 }
 
+struct Message<T> {
+    remaining: usize,
+    value: T,
+}
+
 struct Inner<T> {
     base: u64,
-    buffer: VecDeque<T>,
+    /// Every receiver owes a suffix of the queue, so remaining counts are
+    /// nondecreasing. Fully consumed messages can only form a prefix.
+    buffer: VecDeque<Message<T>>,
     capacity: usize,
     next_waiter_id: u64,
     receivers: usize,
     senders: usize,
     waiters: Vec<(u64, Waker)>,
+}
+
+impl<T> Inner<T> {
+    fn pop_front(&mut self) -> Option<T> {
+        let message = self.buffer.pop_front()?;
+        self.base += 1;
+        Some(message.value)
+    }
 }
 
 struct Shared<T> {
@@ -153,16 +168,21 @@ impl<T: Clone> Sender<T> {
             return Err(SendError(value));
         }
         let receivers = inner.receivers;
-        if inner.buffer.len() == inner.capacity {
-            let _ = inner.buffer.pop_front();
-            inner.base += 1;
-        }
-        inner.buffer.push_back(value);
+        let evicted = if inner.buffer.len() == inner.capacity {
+            inner.pop_front()
+        } else {
+            None
+        };
+        inner.buffer.push_back(Message {
+            remaining: receivers,
+            value,
+        });
         let waiters = mem::take(&mut inner.waiters);
         drop(inner);
         for (_, waker) in waiters {
             waker.wake();
         }
+        drop(evicted);
         Ok(receivers)
     }
 }
@@ -181,23 +201,43 @@ impl<T> Drop for Receiver<T> {
             inner.waiters.retain(|(id, _)| *id != waiter_id);
         }
         inner.receivers -= 1;
-        if inner.receivers == 0 {
-            inner.base += inner.buffer.len() as u64;
-            inner.buffer.clear();
+        let offset = usize::try_from(self.next.saturating_sub(inner.base)).unwrap_or(usize::MAX);
+        for message in inner.buffer.iter_mut().skip(offset) {
+            message.remaining -= 1;
         }
+        let count = inner
+            .buffer
+            .iter()
+            .take_while(|message| message.remaining == 0)
+            .count();
+        inner.base += count as u64;
+        let released = inner.buffer.drain(..count).collect::<Vec<_>>();
+        drop(inner);
+        drop(released);
     }
 }
 
-fn pop_next<T: Clone>(inner: &mut Inner<T>, next: &mut u64) -> Result<T, TryRecvError> {
+fn pop_next<T: Clone>(
+    inner: &mut Inner<T>,
+    next: &mut u64,
+) -> Result<(T, Option<T>), TryRecvError> {
     if *next < inner.base {
         let skipped = inner.base - *next;
         *next = inner.base;
         return Err(TryRecvError::Lagged(skipped));
     }
     let offset = usize::try_from(*next - inner.base).unwrap_or(usize::MAX);
-    if let Some(item) = inner.buffer.get(offset) {
+    if let Some(message) = inner.buffer.get_mut(offset) {
+        let value = message.value.clone();
         *next += 1;
-        return Ok(item.clone());
+        message.remaining -= 1;
+        let released = if message.remaining == 0 {
+            debug_assert_eq!(offset, 0);
+            inner.pop_front()
+        } else {
+            None
+        };
+        return Ok((value, released));
     }
     if inner.senders == 0 {
         Err(TryRecvError::Closed)
@@ -233,8 +273,12 @@ impl<T: Clone> Receiver<T> {
     /// Returns [`TryRecvError::Empty`], [`TryRecvError::Lagged`], or
     /// [`TryRecvError::Closed`].
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        let mut inner = self.shared.inner.lock();
-        pop_next(&mut inner, &mut self.next)
+        let (value, released) = {
+            let mut inner = self.shared.inner.lock();
+            pop_next(&mut inner, &mut self.next)
+        }?;
+        drop(released);
+        Ok(value)
     }
 }
 
@@ -254,8 +298,9 @@ impl<T: Clone> Future for Recv<'_, T> {
         }
         let outcome = pop_next(&mut inner, &mut rx.next);
         match outcome {
-            Ok(value) => {
+            Ok((value, released)) => {
                 drop(inner);
+                drop(released);
                 Poll::Ready(Ok(value))
             }
             Err(TryRecvError::Lagged(n)) => {
@@ -290,3 +335,6 @@ impl<T> Drop for Recv<'_, T> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
